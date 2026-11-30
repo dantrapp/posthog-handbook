@@ -51,7 +51,7 @@ The living edition is the hosted reader. The eBooks are generated editions with 
 
 ## For Developers
 
-Requires Node.js 22+.
+Requires Node.js 22+ and Git 2.36+.
 
 ```bash
 npm run discover

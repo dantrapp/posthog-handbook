@@ -1,19 +1,23 @@
 #!/usr/bin/env node
 
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { readFile, writeFile, mkdir, cp, access, readdir, stat, rm } from "node:fs/promises";
+import { readFile, writeFile, mkdir, mkdtemp, cp, access, readdir, stat, rm } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
+const execFileAsync = promisify(execFile);
 const BASE_URL = "https://posthog.com";
 const PROJECT_REPO_URL = "https://github.com/dantrapp/posthog-handbook";
 const PUBLIC_READER_URL = "https://dantrapp.github.io/posthog-handbook/";
 const SOURCE_REPO = "PostHog/posthog.com";
 const SOURCE_REF = "master";
-const TREE_API = `https://api.github.com/repos/${SOURCE_REPO}/git/trees/${SOURCE_REF}?recursive=1`;
+const SOURCE_GIT_URL = `https://github.com/${SOURCE_REPO}.git`;
 const RAW_BASE = `https://raw.githubusercontent.com/${SOURCE_REPO}/${SOURCE_REF}/`;
 const GITHUB_BASE = `https://github.com/${SOURCE_REPO}/blob/${SOURCE_REF}/`;
 const USER_AGENT = "posthog-handbook-library/0.1";
@@ -234,10 +238,6 @@ async function fetchText(url) {
     }
     await delay(retryDelay);
   }
-}
-
-async function fetchJson(url) {
-  return JSON.parse(await fetchText(url));
 }
 
 function rawUrl(sourcePath) {
@@ -509,16 +509,28 @@ function plainText(markdown) {
 }
 
 async function discoverSourcePages(limit) {
-  const tree = await fetchJson(TREE_API);
-  const pages = tree.tree
-    .filter((entry) => entry.type === "blob")
-    .filter((entry) => /^contents\/handbook\/.+\.mdx?$/i.test(entry.path))
-    .sort((a, b) => a.path.localeCompare(b.path));
-  return Number.isFinite(limit) ? pages.slice(0, limit) : pages;
+  const checkout = await mkdtemp(path.join(tmpdir(), "posthog-handbook-source-"));
+  try {
+    await execFileAsync("git", [
+      "clone", "--depth=1", "--filter=blob:none", "--no-checkout", "--single-branch",
+      "--branch", SOURCE_REF, SOURCE_GIT_URL, checkout,
+    ]);
+    const { stdout } = await execFileAsync("git", [
+      "-C", checkout, "ls-tree", "-rz", "--format=%(objecttype)%x09%(path)", "HEAD", "--",
+      "contents/handbook/",
+    ]);
+    const pages = stdout.split("\0")
+      .filter((entry) => entry.startsWith("blob\t"))
+      .map((entry) => entry.slice("blob\t".length))
+      .filter((sourcePath) => /^contents\/handbook\/.+\.mdx?$/i.test(sourcePath))
+      .sort((a, b) => a.localeCompare(b));
+    return Number.isFinite(limit) ? pages.slice(0, limit) : pages;
+  } finally {
+    await rm(checkout, { recursive: true, force: true });
+  }
 }
 
-async function enrichPage(entry, index) {
-  const sourcePath = entry.path;
+async function enrichPage(sourcePath, index) {
   const markdown = await fetchText(rawUrl(sourcePath));
   const { frontmatter, body } = stripFrontmatter(markdown);
   const title = inferTitle(sourcePath, frontmatter, body);
@@ -1426,12 +1438,12 @@ async function commandDiscover(args) {
     sourceRef: SOURCE_REF,
     generatedAt: new Date().toISOString(),
     pageCount: pages.length,
-    pages: pages.map((page) => ({
-      sourcePath: page.path,
-      canonicalUrl: `${BASE_URL}${canonicalPath(page.path)}`,
-      rawUrl: rawUrl(page.path),
-      githubUrl: githubUrl(page.path),
-      section: sectionFor(page.path),
+    pages: pages.map((sourcePath) => ({
+      sourcePath,
+      canonicalUrl: `${BASE_URL}${canonicalPath(sourcePath)}`,
+      rawUrl: rawUrl(sourcePath),
+      githubUrl: githubUrl(sourcePath),
+      section: sectionFor(sourcePath),
     })),
   };
   await writeFile(path.join(cacheDir, "source-tree.json"), `${JSON.stringify(payload, null, 2)}\n`);
